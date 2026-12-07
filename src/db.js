@@ -5,6 +5,16 @@ export const WIN_PROBABILITY = { Lead: 0.1, Qualified: 0.25, Proposal: 0.5, Nego
 
 const opts = { timestamps: true, toJSON: { virtuals: true, versionKey: false } };
 
+export const ROLES = ['admin', 'sales'];
+
+export const User = mongoose.model('User', new mongoose.Schema({
+  name: { type: String, required: true, trim: true },
+  email: { type: String, required: true, unique: true, trim: true, lowercase: true },
+  passwordHash: { type: String, required: true },
+  role: { type: String, enum: ROLES, default: 'sales' },
+  active: { type: Boolean, default: true },
+}, { ...opts, toJSON: { virtuals: true, versionKey: false, transform: (doc, ret) => { delete ret.passwordHash; return ret; } } }));
+
 export const Contact = mongoose.model('Contact', new mongoose.Schema({
   name: { type: String, required: true, trim: true },
   company: { type: String, required: true, trim: true },
@@ -19,11 +29,14 @@ export const Deal = mongoose.model('Deal', new mongoose.Schema({
   stage: { type: String, enum: STAGES, default: 'Lead' },
   due: { type: String, default: '' }, // YYYY-MM-DD of next step
   notes: { type: String, default: '' },
+  owner: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  closedAt: { type: Date }, // set when the deal moves to Won or Lost
 }, opts));
 
 export const Activity = mongoose.model('Activity', new mongoose.Schema({
   text: { type: String, required: true, trim: true },
   deal: { type: mongoose.Schema.Types.ObjectId, ref: 'Deal' },
+  user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
 }, opts));
 
 let memServer;

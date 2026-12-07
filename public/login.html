@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Sign in · Pipeline CRM</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={theme:{extend:{colors:{brand:{DEFAULT:'#00a862',dark:'#008a50'}},fontFamily:{sans:['Inter','system-ui','sans-serif'],display:['"Space Grotesk"','system-ui','sans-serif']}}}}</script>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+</head>
+<body class="min-h-screen grid md:grid-cols-2 font-sans text-[#0b0b10]">
+  <section class="bg-brand text-white p-10 flex flex-col justify-end">
+    <h1 class="font-display font-bold text-5xl leading-none">Pipeline CRM</h1>
+    <p class="mt-3 text-lg opacity-90 max-w-sm">Deals, contacts and forecasts in one board, with an assistant that can do the busywork.</p>
+  </section>
+  <section class="p-8 flex items-center justify-center">
+    <form id="f" class="w-full max-w-sm grid gap-4">
+      <h2 class="font-display font-bold text-3xl">Sign in</h2>
+      <label class="grid gap-1 text-sm font-medium">Email<input name="email" type="email" autocomplete="username" required class="h-11 rounded-lg border border-slate-200 px-3 text-base focus:outline-none focus:ring-2 focus:ring-brand"></label>
+      <label class="grid gap-1 text-sm font-medium">Password<input name="password" type="password" autocomplete="current-password" required class="h-11 rounded-lg border border-slate-200 px-3 text-base focus:outline-none focus:ring-2 focus:ring-brand"></label>
+      <p id="err" class="text-sm text-red-600 hidden" role="alert"></p>
+      <button class="h-11 rounded-lg bg-brand text-white font-semibold hover:bg-brand-dark">Sign in</button>
+      <p class="text-xs text-slate-500">Demo: admin@demo.test / admin1234 · sam@demo.test / sales1234</p>
+    </form>
+  </section>
+  <script>
+    document.getElementById('f').addEventListener('submit', async e => {
+      e.preventDefault();
+      const err = document.getElementById('err');
+      const res = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.fromEntries(new FormData(e.target))) });
+      if (res.ok) location.href = '/';
+      else { err.textContent = (await res.json().catch(() => ({}))).error || 'Sign-in failed'; err.classList.remove('hidden'); }
+    });
+  </script>
+</body>
+</html>

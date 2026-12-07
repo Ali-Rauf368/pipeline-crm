@@ -1,35 +1,53 @@
 # Pipeline CRM
 
-A small sales CRM: a drag-and-drop deal pipeline, contacts, an activity log, and an AI assistant (Claude) that answers questions about your pipeline.
+A sales CRM with a drag-and-drop deal pipeline, user accounts with roles, an analytics dashboard, and an AI assistant (Claude) that can look things up and make changes after you approve them.
 
-**Stack:** HTML + vanilla JavaScript + Tailwind CSS (frontend) · Node.js + Express (API) · MongoDB via Mongoose (database) · Anthropic SDK (chatbot)
+**Stack:** HTML + vanilla JavaScript + Tailwind CSS · Node.js + Express · MongoDB (Mongoose) · Anthropic SDK · Chart.js
 
 ## Run it
 
 ```bash
 npm install
-cp .env.example .env        # set MONGODB_URI
+cp .env.example .env        # set MONGODB_URI and JWT_SECRET
 ant auth login              # or set ANTHROPIC_API_KEY in .env
 npm run dev                 # http://localhost:3000
 ```
 
-- If the database is empty on startup, it is filled with sample data. Run `npm run seed` to reset it to the sample data.
-- If `MONGODB_URI` is empty, a throwaway in-memory MongoDB is started (dev only; needs a CPU with AVX).
-- Quick MongoDB: `docker run -d -p 27017:27017 mongo:7`, or a free MongoDB Atlas cluster.
+On first start (no users in the database) demo data is loaded. `npm run seed` resets it.
+
+| Demo login | Password | Role |
+|---|---|---|
+| admin@demo.test | admin1234 | Admin |
+| sam@demo.test | sales1234 | Sales |
+| riley@demo.test | sales1234 | Sales |
+
+Change or deactivate these accounts on the Team page before real use.
+
+## Features
+
+- **Users and roles.** Login uses an httpOnly JWT cookie and bcrypt-hashed passwords, and login attempts are rate-limited. **Admins** see every deal, assign deal owners, delete contacts and manage users. **Sales reps** see and change only their own deals and the activity on them. The same rules apply to the AI assistant, because it calls the same service layer (`src/services.js`).
+- **Pipeline.** A drag-and-drop board, deals and contacts, an activity log, and search.
+- **Analytics.** Won revenue by month (last 12 months), pipeline value by stage, and a rep leaderboard with win rate. Admins see the team's figures; reps see their own.
+- **AI assistant** (`src/agent.js`). Runs on `claude-opus-5-5` using tool use:
+  - *Read tools* run straight away: `search_deals`, `pipeline_summary`, `list_contacts`, `recent_activity`.
+  - *Write tools* pause and show an approval card in the chat: `create_deal`, `update_deal`, `create_contact`, `log_activity`. Nothing changes until the user clicks Approve. Cancelling tells the model the action was declined.
+  - Conversations are held in server memory for 2 hours, which works for a single server instance. Use Redis or MongoDB for them if you run several.
+  - Server-side refusal fallback is on (`fallbacks: "default"`).
 
 ## API
 
-| Method | Path | |
+All routes except login need a session.
+
+| Method | Path | Notes |
 |---|---|---|
-| GET/POST | `/api/deals` | list / create |
-| PUT/DELETE | `/api/deals/:id` | update (incl. stage moves) / delete |
-| GET/POST | `/api/contacts` | list / create |
-| PUT/DELETE | `/api/contacts/:id` | update / delete |
-| GET/POST | `/api/activities` | recent activity / log one |
-| POST | `/api/chat` | `{messages:[{role,content}]}` → streamed text reply |
+| POST | `/api/auth/login`, `/api/auth/logout` | |
+| GET | `/api/me`, `/api/meta` | |
+| GET/POST/PUT | `/api/users[/:id]` | create and update are admin only |
+| GET/POST/DELETE | `/api/contacts[/:id]` | delete is admin only |
+| GET/POST/PUT/DELETE | `/api/deals[/:id]` | limited to the rep's own deals |
+| GET/POST | `/api/activities` | |
+| GET | `/api/analytics` | |
+| POST | `/api/chat` | `{conversationId?, message}` → `{conversationId, reply, pending?, changed}` |
+| POST | `/api/chat/decide` | `{conversationId, approve}` |
 
-## The assistant
-
-`src/chat.js` sends a JSON snapshot of the CRM along with the conversation to `claude-opus-5-5` and streams the reply back. It can read your data but can't change it. Server-side refusal fallback is turned on (`fallbacks: "default"`).
-
-Tailwind loads from its Play CDN for simplicity. For production, switch to the Tailwind CLI build.
+Tailwind loads from its Play CDN for simplicity. For production, switch to the Tailwind CLI build and set `NODE_ENV=production` (this makes the login cookie `secure` and makes `JWT_SECRET` required).

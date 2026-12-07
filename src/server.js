@@ -1,78 +1,103 @@
 import 'dotenv/config';
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
-import { connect, Contact, Deal, Activity, STAGES } from './db.js';
+import { connect, Contact, User, STAGES, ROLES } from './db.js';
 import { seed } from './seed.js';
-import { chatHandler } from './chat.js';
+import { requireAuth, requireRole, login, setSession, clearSession, hashPassword, rateLimit } from './auth.js';
+import * as svc from './services.js';
+import { analytics } from './analytics.js';
+import * as agent from './agent.js';
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '200kb' }));
+app.use(cookieParser());
 app.use(express.static(path.join(path.dirname(fileURLToPath(import.meta.url)), '../public')));
 
 const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
-const log = (text, deal) => Activity.create({ text, deal });
-const pick = (o, keys) => Object.fromEntries(keys.filter(k => o[k] !== undefined).map(k => [k, o[k]]));
-const DEAL_FIELDS = ['name', 'contact', 'value', 'stage', 'due', 'notes'];
-const CONTACT_FIELDS = ['name', 'company', 'email', 'phone'];
+const api = express.Router();
 
-app.get('/api/meta', (req, res) => res.json({ stages: STAGES }));
+// ---- auth ----
+api.post('/auth/login', rateLimit('login', 10, 15 * 60e3), wrap(async (req, res) => {
+  const user = await login(req.body?.email, req.body?.password);
+  if (!user) return res.status(401).json({ error: 'Wrong email or password' });
+  setSession(res, user);
+  res.json(user);
+}));
+api.post('/auth/logout', (req, res) => { clearSession(res); res.sendStatus(204); });
 
-// Contacts
-app.get('/api/contacts', wrap(async (req, res) => res.json(await Contact.find().sort({ name: 1 }))));
-app.post('/api/contacts', wrap(async (req, res) => {
-  const c = await Contact.create(pick(req.body, CONTACT_FIELDS));
-  await log(`Added contact ${c.name}`);
-  res.status(201).json(c);
+api.use(requireAuth); // everything below needs a logged-in user
+api.get('/me', (req, res) => res.json(req.user));
+api.get('/meta', (req, res) => res.json({ stages: STAGES, roles: ROLES }));
+
+// ---- users (admin) ----
+api.get('/users', wrap(async (req, res) => res.json(await User.find(req.user.role === 'admin' ? {} : { active: true }, 'name email role active').sort({ name: 1 }))));
+api.post('/users', requireRole('admin'), wrap(async (req, res) => {
+  const { name, email, password, role } = req.body || {};
+  if (!password || String(password).length < 8) throw new svc.HttpError(400, 'Password must be at least 8 characters');
+  const u = await User.create({ name, email, role, passwordHash: await hashPassword(String(password)) });
+  res.status(201).json(u);
 }));
-app.put('/api/contacts/:id', wrap(async (req, res) => {
-  const c = await Contact.findByIdAndUpdate(req.params.id, pick(req.body, CONTACT_FIELDS), { new: true, runValidators: true });
-  c ? res.json(c) : res.sendStatus(404);
+api.put('/users/:id', requireRole('admin'), wrap(async (req, res) => {
+  const u = await User.findById(req.params.id);
+  if (!u) return res.sendStatus(404);
+  const { name, role, active, password } = req.body || {};
+  if (u.id === req.user.id && (role === 'sales' || active === false)) throw new svc.HttpError(400, "You can't demote or deactivate yourself");
+  if (name !== undefined) u.name = name;
+  if (role !== undefined) u.role = role;
+  if (active !== undefined) u.active = !!active;
+  if (password) { if (String(password).length < 8) throw new svc.HttpError(400, 'Password must be at least 8 characters'); u.passwordHash = await hashPassword(String(password)); }
+  await u.save();
+  res.json(u);
 }));
-app.delete('/api/contacts/:id', wrap(async (req, res) => {
+
+// ---- contacts ----
+api.get('/contacts', wrap(async (req, res) => res.json(await Contact.find().sort({ name: 1 }))));
+api.post('/contacts', wrap(async (req, res) => res.status(201).json(await svc.createContact(req.user, req.body))));
+api.delete('/contacts/:id', requireRole('admin'), wrap(async (req, res) => {
   const c = await Contact.findByIdAndDelete(req.params.id);
   if (!c) return res.sendStatus(404);
-  await Deal.updateMany({ contact: c._id }, { $unset: { contact: 1 } });
-  await log(`Deleted contact ${c.name}`);
+  await mongoose.model('Deal').updateMany({ contact: c._id }, { $unset: { contact: 1 } });
+  await svc.log(req.user, `Deleted contact ${c.name}`);
   res.sendStatus(204);
 }));
 
-// Deals
-app.get('/api/deals', wrap(async (req, res) => res.json(await Deal.find().populate('contact', 'name company').sort({ updatedAt: -1 }))));
-app.post('/api/deals', wrap(async (req, res) => {
-  const d = await Deal.create(pick(req.body, DEAL_FIELDS));
-  await log(`New deal ${d.name}, $${d.value.toLocaleString('en-US')}`, d._id);
-  res.status(201).json(await d.populate('contact', 'name company'));
-}));
-app.put('/api/deals/:id', wrap(async (req, res) => {
-  const before = await Deal.findById(req.params.id);
-  if (!before) return res.sendStatus(404);
-  const d = await Deal.findByIdAndUpdate(req.params.id, pick(req.body, DEAL_FIELDS), { new: true, runValidators: true }).populate('contact', 'name company');
-  await log(before.stage !== d.stage ? `Moved ${d.name} to ${d.stage}` : `Updated ${d.name}`, d._id);
-  res.json(d);
-}));
-app.delete('/api/deals/:id', wrap(async (req, res) => {
-  const d = await Deal.findByIdAndDelete(req.params.id);
-  if (!d) return res.sendStatus(404);
-  await log(`Deleted deal ${d.name}`);
-  res.sendStatus(204);
-}));
+// ---- deals ----
+api.get('/deals', wrap(async (req, res) => res.json(await svc.listDeals(req.user))));
+api.post('/deals', wrap(async (req, res) => res.status(201).json(await svc.createDeal(req.user, req.body))));
+api.put('/deals/:id', wrap(async (req, res) => res.json(await svc.updateDeal(req.user, req.params.id, req.body))));
+api.delete('/deals/:id', wrap(async (req, res) => { await svc.deleteDeal(req.user, req.params.id); res.sendStatus(204); }));
 
-// Activity
-app.get('/api/activities', wrap(async (req, res) => res.json(await Activity.find().sort({ createdAt: -1 }).limit(50))));
-app.post('/api/activities', wrap(async (req, res) => res.status(201).json(await Activity.create(pick(req.body, ['text', 'deal'])))));
+// ---- activity & analytics ----
+api.get('/activities', wrap(async (req, res) => res.json(await svc.recentActivity(req.user))));
+api.post('/activities', wrap(async (req, res) => {
+  const text = String(req.body?.text || '').trim();
+  if (!text) throw new svc.HttpError(400, 'Text is required');
+  if (req.body.deal) await svc.findDeal(req.user, req.body.deal);
+  res.status(201).json(await svc.log(req.user, text, req.body.deal));
+}));
+api.get('/analytics', wrap(async (req, res) => res.json(await analytics(req.user))));
 
-// AI assistant
-app.post('/api/chat', wrap(chatHandler));
+// ---- AI agent ----
+const chatLimit = rateLimit('chat', 30, 60e3);
+api.post('/chat', chatLimit, wrap(async (req, res) => res.json(await agent.chat(req.user, req.body || {}))));
+api.post('/chat/decide', chatLimit, wrap(async (req, res) => res.json(await agent.decide(req.user, req.body || {}))));
 
+app.use('/api', api);
 app.use((err, req, res, next) => {
+  if (err instanceof svc.HttpError) return res.status(err.status).json({ error: err.message });
   if (err instanceof mongoose.Error.ValidationError || err instanceof mongoose.Error.CastError) return res.status(400).json({ error: err.message });
+  if (err?.code === 11000) return res.status(409).json({ error: 'That email is already in use' });
+  const aiMsg = agent.chatErrorMessage(err);
+  if (aiMsg) { console.error('agent error:', err.message); return res.status(502).json({ error: aiMsg }); }
   console.error(err);
   res.status(500).json({ error: 'Server error' });
 });
 
 const { inMemory } = await connect();
-if (inMemory || (await Contact.estimatedDocumentCount()) === 0) await seed();
+if (inMemory || (await User.estimatedDocumentCount()) === 0) await seed();
 const port = process.env.PORT || 3000;
 app.listen(port, () => console.log(`Pipeline CRM running at http://localhost:${port}`));
