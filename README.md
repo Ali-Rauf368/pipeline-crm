@@ -13,6 +13,25 @@ ant auth login              # or set ANTHROPIC_API_KEY in .env
 npm run dev                 # http://localhost:3000
 ```
 
+### With Docker (app + MongoDB)
+
+```bash
+echo "JWT_SECRET=$(openssl rand -hex 32)" >> .env
+echo "ANTHROPIC_API_KEY=sk-ant-..." >> .env   # the container can't use your `ant` login
+docker compose up --build                     # http://localhost:3000
+```
+
+Data is kept in the `mongo-data` volume. MongoDB 5+ needs a CPU with AVX; on older machines add `MONGO_IMAGE=mongo:4.4` to `.env`.
+
+### Tests
+
+```bash
+npm test                                        # uses an in-memory MongoDB
+TEST_MONGODB_URI=mongodb://127.0.0.1:27017/crm-test npm test   # or a real one (database is wiped)
+```
+
+The tests cover login, role scoping (reps can't see or change other reps' deals, only admins manage users), analytics scoping, and the assistant's approval flow. They use a scripted fake Claude client, so they make no API calls and cost nothing.
+
 On first start (no users in the database) demo data is loaded. `npm run seed` resets it.
 
 | Demo login | Password | Role |
@@ -31,7 +50,7 @@ Change or deactivate these accounts on the Team page before real use.
 - **AI assistant** (`src/agent.js`). Runs on `claude-opus-5-5` using tool use:
   - *Read tools* run straight away: `search_deals`, `pipeline_summary`, `list_contacts`, `recent_activity`.
   - *Write tools* pause and show an approval card in the chat: `create_deal`, `update_deal`, `create_contact`, `log_activity`. Nothing changes until the user clicks Approve. Cancelling tells the model the action was declined.
-  - Conversations are held in server memory for 2 hours, which works for a single server instance. Use Redis or MongoDB for them if you run several.
+  - Conversations are stored in MongoDB (the `conversations` collection) and auto-deleted after a week idle. Each conversation belongs to one user.
   - Server-side refusal fallback is on (`fallbacks: "default"`).
 
 ## API

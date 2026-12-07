@@ -1,11 +1,13 @@
 // AI assistant with tools. Read tools run straight away; tools that change data
 // pause the loop until the user approves them in the UI.
-import crypto from 'node:crypto';
+import mongoose from 'mongoose';
 import Anthropic from '@anthropic-ai/sdk';
-import { Contact, STAGES, WIN_PROBABILITY } from './db.js';
+import { Contact, Conversation, STAGES, WIN_PROBABILITY } from './db.js';
 import * as svc from './services.js';
 
-const client = new Anthropic(); // ANTHROPIC_API_KEY or an `ant auth login` profile
+let client; // created on first use: ANTHROPIC_API_KEY or an `ant auth login` profile
+const getClient = () => (client ??= new Anthropic());
+export const setClient = c => { client = c; }; // for tests
 const MODEL = 'claude-opus-5-5';
 const MAX_STEPS = 10;
 
@@ -90,22 +92,25 @@ async function exec(user, block) {
   }
 }
 
-// ---- conversations (in memory, per server instance) ----
-const convos = new Map();
-setInterval(() => { const cut = Date.now() - 2 * 3600e3; for (const [k, c] of convos) if (c.touched < cut) convos.delete(k); }, 600e3).unref();
-
-function getConvo(user, id) {
-  const c = id && convos.get(id);
-  if (c && c.userId === user.id) { c.touched = Date.now(); return c; }
-  const n = { id: crypto.randomUUID(), userId: user.id, messages: [], pending: null, touched: Date.now() };
-  convos.set(n.id, n);
-  return n;
+// ---- conversations (stored in MongoDB) ----
+async function getConvo(user, id) {
+  if (id && mongoose.isValidObjectId(id)) {
+    const c = await Conversation.findOne({ _id: id, user: user._id });
+    if (c) return c;
+  }
+  return new Conversation({ user: user._id });
 }
+async function save(convo) {
+  // If a request failed mid-loop, the history can end with tool calls that never got
+  // results; the API would reject every later request, so drop that dangling turn.
+  const last = convo.messages.at(-1);
+  if (!convo.pending && last?.role === 'assistant' && Array.isArray(last.content) && last.content.some(b => b.type === 'tool_use')) convo.messages.pop();
+  convo.markModified('messages'); convo.markModified('pending'); await convo.save(); }
 
 async function loop(user, convo) {
   let reply = '', changed = false;
   for (let step = 0; step < MAX_STEPS; step++) {
-    const res = await client.beta.messages.create({
+    const res = await getClient().beta.messages.create({
       model: MODEL,
       max_tokens: 16000,
       betas: ['server-side-fallback-2026-07-01'],
@@ -127,8 +132,8 @@ async function loop(user, convo) {
     if (writes.length) {
       // Run the reads now; hold everything until the user decides on the writes.
       const readResults = await Promise.all(uses.filter(b => !WRITE_TOOLS.has(b.name)).map(b => exec(user, b)));
-      convo.pending = { uses, readResults };
       const actions = await Promise.all(writes.map(b => describe(user, b.name, b.input || {})));
+      convo.pending = { uses, readResults, actions };
       return { reply, changed, pending: actions };
     }
     convo.messages.push({ role: 'user', content: await Promise.all(uses.map(b => exec(user, b))) });
@@ -137,17 +142,18 @@ async function loop(user, convo) {
 }
 
 export async function chat(user, { conversationId, message }) {
-  const convo = getConvo(user, conversationId);
+  const convo = await getConvo(user, conversationId);
   if (convo.pending) throw new svc.HttpError(409, 'Approve or cancel the pending action first');
   const text = String(message || '').trim().slice(0, 4000);
   if (!text) throw new svc.HttpError(400, 'Empty message');
   convo.messages.push({ role: 'user', content: text });
-  return { conversationId: convo.id, ...(await loop(user, convo)) };
+  try { return { conversationId: convo.id, ...(await loop(user, convo)) }; }
+  finally { await save(convo); }
 }
 
 export async function decide(user, { conversationId, approve }) {
-  const convo = getConvo(user, conversationId);
-  if (convo.id !== conversationId || !convo.pending) throw new svc.HttpError(409, 'Nothing is waiting for approval');
+  const convo = await getConvo(user, conversationId);
+  if (convo.isNew || !convo.pending) throw new svc.HttpError(409, 'Nothing is waiting for approval');
   const { uses, readResults } = convo.pending;
   convo.pending = null;
   const results = [];
@@ -157,8 +163,10 @@ export async function decide(user, { conversationId, approve }) {
     else results.push({ type: 'tool_result', tool_use_id: b.id, content: 'The user declined this action. Do not retry it unless they ask again.' });
   }
   convo.messages.push({ role: 'user', content: results });
-  const out = await loop(user, convo);
-  return { conversationId: convo.id, ...out, changed: approve || out.changed };
+  try {
+    const out = await loop(user, convo);
+    return { conversationId: convo.id, ...out, changed: approve || out.changed };
+  } finally { await save(convo); }
 }
 
 export function chatErrorMessage(err) {

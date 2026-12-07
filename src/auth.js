@@ -10,7 +10,7 @@ if (!SECRET) {
   console.warn('JWT_SECRET not set: using a random one. Everyone is logged out on restart.');
 }
 const COOKIE = 'crm_token';
-const cookieOpts = { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', maxAge: 7 * 864e5 };
+const cookieOpts = { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production' && !process.env.COOKIE_INSECURE, maxAge: 7 * 864e5 };
 
 export const hashPassword = pw => bcrypt.hash(pw, 11);
 

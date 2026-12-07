@@ -39,6 +39,16 @@ export const Activity = mongoose.model('Activity', new mongoose.Schema({
   user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
 }, opts));
 
+// AI assistant conversations. `messages` holds the exact API message history
+// (thinking blocks included); `pending` holds tool calls waiting for approval.
+const conversationSchema = new mongoose.Schema({
+  user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  messages: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  pending: { type: mongoose.Schema.Types.Mixed, default: null },
+}, { timestamps: true, minimize: false });
+conversationSchema.index({ updatedAt: 1 }, { expireAfterSeconds: 7 * 86400 }); // auto-delete after a week idle
+export const Conversation = mongoose.model('Conversation', conversationSchema);
+
 let memServer;
 export async function connect() {
   let uri = process.env.MONGODB_URI;
@@ -49,5 +59,12 @@ export async function connect() {
     console.warn('MONGODB_URI not set: using an in-memory database. Data is lost on restart.');
   }
   await mongoose.connect(uri);
+  await Conversation.syncIndexes();
   return { inMemory: !!memServer };
+}
+
+export async function disconnect() {
+  await mongoose.disconnect();
+  await memServer?.stop();
+  memServer = undefined;
 }
